@@ -1,0 +1,134 @@
+---
+- name: Install PostgreSQL 16 Stack with Extensions and Node Exporter
+  hosts: Postgres_Pix
+  become: true
+  vars:
+    pg_version: "16"
+    pg_config_path: "/etc/postgresql/{{ pg_version }}/main"
+    local_pkg_path: "/home/ansible/install_postgres_playbook/postgres_package/"
+    remote_pkg_path: "/home/ansible/postgres_package/"
+
+  tasks:
+    - name: Установка системных зависимостей (psycopg2, acl)
+      ansible.builtin.apt:
+        name: 
+          - python3-psycopg2
+          - acl
+        state: present
+        update_cache: yes
+
+    - name: Подготовка папки для пакетов на сервере
+      ansible.builtin.file:
+        path: "{{ remote_pkg_path }}"
+        state: "{{ item }}"
+      loop: [ 'absent', 'directory' ]
+
+    - name: Синхронизация пакетов с контроллера
+      ansible.posix.synchronize:
+        src: "{{ local_pkg_path }}"
+        dest: "{{ remote_pkg_path }}"
+
+    - name: Поиск и установка deb пакетов
+      ansible.builtin.find:
+        paths: "{{ remote_pkg_path }}"
+        patterns: "*.deb"
+      register: deb_files
+
+    - name: Установка пакетов
+      ansible.builtin.apt:
+        deb: "{{ item }}"
+      loop: "{{ deb_files.files | map(attribute='path') | list }}"
+      register: apt_res
+      failed_when: 
+        - apt_res.rc is defined and apt_res.rc != 0
+        - "'A later version is already installed' not in apt_res.msg"
+
+    - name: Инициализация кластера (идемпотентно)
+      ansible.builtin.command: "pg_createcluster {{ pg_version }} main"
+      args:
+        creates: "{{ pg_config_path }}/postgresql.conf"
+      notify: Restart PostgreSQL
+
+    - name: Запуск PostgreSQL
+      ansible.builtin.systemd:
+        name: "postgresql@{{ pg_version }}-main"
+        state: started
+        enabled: yes
+
+    - name: Конфигурация postgresql.conf
+      ansible.builtin.lineinfile:
+        path: "{{ pg_config_path }}/postgresql.conf"
+        regexp: "{{ item.regexp }}"
+        line: "{{ item.line }}"
+        state: present
+      loop:
+        - { regexp: "^#?listen_addresses\\s*=", line: "listen_addresses = '*'" }
+        - { regexp: "^#?shared_preload_libraries\\s*=", line: "shared_preload_libraries = 'pg_stat_statements, anon'" }
+      notify: Restart PostgreSQL
+
+    - name: Настройка прав доступа pg_hba.conf
+      community.general.postgresql_pg_hba:
+        dest: "{{ pg_config_path }}/pg_hba.conf"
+        contype: host
+        databases: all
+        users: "{{ item.user }}"
+        address: "{{ item.address }}"
+        method: "{{ item.method }}"
+      loop:
+        - { user: "all", address: "0.0.0.0/0", method: "md5" }
+        - { user: "postgres", address: "10.10.140.28/32", method: "trust" }
+        - { user: "postgres", address: "10.10.140.28/32", method: "scram-sha-256" }
+      notify: Restart PostgreSQL
+
+    - name: Применение настроек (flush handlers)
+      ansible.builtin.meta: flush_handlers
+
+    - name: Активация расширений в базе данных
+      community.general.postgresql_query:
+        db: postgres
+        login_user: postgres
+        login_unix_socket: /var/run/postgresql
+        query: "CREATE EXTENSION IF NOT EXISTS pg_stat_statements; CREATE EXTENSION IF NOT EXISTS anon CASCADE; SELECT anon.init();"
+      become: yes
+      become_user: postgres
+
+    - name: Копирование бинарного файла node_exporter
+      ansible.builtin.copy:
+        src: "{{ remote_pkg_path }}node_exporter-1.11.1.linux-amd64/node_exporter"
+        dest: /usr/local/bin/node_exporter
+        mode: '0755'
+        remote_src: yes
+
+    - name: Создание службы node_exporter.service
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/node_exporter.service
+        content: |
+          [Unit]
+          Description=Node Exporter
+          After=network.target
+
+          [Service]
+          User=root
+          Group=root
+          Type=simple
+          ExecStart=/usr/local/bin/node_exporter
+
+          [Install]
+          WantedBy=multi-user.target
+
+    - name: Запуск и включение службы node_exporter
+      ansible.builtin.systemd:
+        name: node_exporter
+        state: started
+        enabled: yes
+        daemon_reload: yes
+
+    - name: Финальное уведомление
+      ansible.builtin.debug:
+        msg: "Далее нужно настроить вручную pgbouncer"
+
+  handlers:
+    - name: Restart PostgreSQL
+      ansible.builtin.service:
+        name: postgresql
+        state: restarted
