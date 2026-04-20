@@ -76,8 +76,8 @@
         method: "{{ item.method }}"
       loop:
         - { user: "all", address: "0.0.0.0/0", method: "md5" }
-        - { user: "postgres", address: "10.10.140.28/32", method: "trust" }
-        - { user: "postgres", address: "10.10.140.28/32", method: "scram-sha-256" }
+        #- { user: "postgres", address: "0.0.0.0/0", method: "trust" } Адрес БД Main
+        #- { user: "postgres", address: "0.0.0.0/0", method: "scram-sha-256" } Адрес БД Main
       notify: Restart PostgreSQL
 
     - name: Применение настроек (flush handlers)
