@@ -1,0 +1,112 @@
+---
+- name: Установка PostgreSQL из локальных .deb пакетов
+  hosts: localhost
+  connection: local
+  become: yes
+  gather_facts: yes
+  
+  vars:
+    local_pkg_path: /mnt/c/Users/K5/Documents/Ansible+Postgres/Ansible-Postgres-T1/postgres_package
+    postgres_version: 16
+    cluster_name: main
+  
+  tasks:
+    # 1. Проверка наличия пакетов
+    - name: Проверить существование директории с пакетами
+      ansible.builtin.stat:
+        path: "{{ local_pkg_path }}"
+      register: pkg_dir
+    
+    - name: Остановка, если директория не существует
+      fail:
+        msg: "Директория с пакетами не найдена: {{ local_pkg_path }}"
+      when: not pkg_dir.stat.exists
+    
+    # 2. Поиск .deb файлов
+    - name: Найти все .deb файлы
+      ansible.builtin.find:
+        paths: "{{ local_pkg_path }}"
+        patterns: "*.deb"
+        recurse: no
+      register: deb_files
+    
+    # 3. Отладка - показать найденные файлы
+    - name: Показать найденные .deb файлы
+      debug:
+        msg: 
+          - "Найдено {{ deb_files.files | length }} .deb файлов"
+          - "Файлы: {{ deb_files.files | map(attribute='path') | list }}"
+    
+    # 4. Сортировка пакетов для правильной установки (зависимости сначала)
+    - name: Сортировка пакетов
+      set_fact:
+        sorted_packages: "{{ deb_files.files | map(attribute='path') | sort }}"
+    
+    # 5. Установка всех .deb пакетов
+    - name: Установка пакетов PostgreSQL
+      ansible.builtin.apt:
+        deb: "{{ item }}"
+      loop: "{{ sorted_packages }}"
+      register: apt_res
+      failed_when:
+        - apt_res.rc is defined and apt_res.rc != 0
+        - "'A later version is already installed' not in apt_res.msg | default('')"
+      when: deb_files.files | length > 0
+    
+    # 6. Проверка установки PostgreSQL
+    - name: Проверить установку PostgreSQL
+      ansible.builtin.command:
+        cmd: "pg_config --version"
+      register: pg_version_check
+      changed_when: false
+      ignore_errors: yes
+    
+    - name: Версия PostgreSQL
+      debug:
+        msg: "PostgreSQL версия: {{ pg_version_check.stdout }}"
+      when: pg_version_check.rc == 0
+    
+    # 7. Проверка существующих кластеров
+    - name: Проверить существующие кластеры
+      ansible.builtin.command:
+        cmd: "pg_lsclusters -h"
+      register: existing_clusters
+      changed_when: false
+      ignore_errors: yes
+    
+    # 8. Инициализация кластера (если не существует)
+    - name: Инициализация кластера PostgreSQL
+      ansible.builtin.command:
+        cmd: "pg_createcluster {{ postgres_version }} {{ cluster_name }} --start"
+      register: init_cluster
+      changed_when: true
+      when: 
+        - pg_version_check.rc == 0
+        - "'{{ postgres_version }} {{ cluster_name }}' not in existing_clusters.stdout | default('')"
+    
+    - name: Результат инициализации
+      debug:
+        msg: "Кластер {{ postgres_version }} {{ cluster_name }} создан"
+      when: init_cluster.changed is defined and init_cluster.changed
+    
+    # 9. Запуск PostgreSQL
+    - name: Запустить PostgreSQL сервис
+      ansible.builtin.systemd:
+        name: postgresql
+        state: started
+        enabled: yes
+      when: pg_version_check.rc == 0
+      ignore_errors: yes
+    
+    # 10. Проверка статуса
+    - name: Проверить статус PostgreSQL
+      ansible.builtin.command:
+        cmd: "pg_isready"
+      register: pg_ready
+      changed_when: false
+      when: pg_version_check.rc == 0
+    
+    - name: Статус PostgreSQL
+      debug:
+        msg: "PostgreSQL готов к работе: {{ pg_ready.rc == 0 }}"
+      when: pg_version_check.rc == 0
