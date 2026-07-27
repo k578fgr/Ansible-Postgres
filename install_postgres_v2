@@ -1,0 +1,142 @@
+---
+- name: Install PostgreSQL 16 exactly as manual working method
+  hosts: all
+  become: true
+  vars:
+    pg_version: "16"
+    remote_pkg_path: "/home/ansible/postgres_package/"
+    local_pkg_path: "/home/ansible/install_postgres_playbook/postgres_package/"
+
+  tasks:
+    - name: Check if initdb already exists
+      ansible.builtin.stat:
+        path: "/usr/lib/postgresql/{{ pg_version }}/bin/initdb"
+      register: initdb_stat
+
+    - name: Install packages if initdb missing
+      block:
+        - name: Ensure package directory exists
+          ansible.builtin.file:
+            path: "{{ remote_pkg_path }}"
+            state: directory
+
+        - name: Copy all deb packages to server
+          ansible.builtin.copy:
+            src: "{{ local_pkg_path }}"
+            dest: "{{ remote_pkg_path }}"
+            mode: '0644'
+
+        - name: Install client package (as in manual)
+          ansible.builtin.shell:
+            cmd: "dpkg -i {{ remote_pkg_path }}postgresql-client-16_16.2-1.pgdg22.04+1_amd64.deb || true"
+
+        - name: Install server package (as in manual)
+          ansible.builtin.shell:
+            cmd: "dpkg -i {{ remote_pkg_path }}postgresql-16_16.12-1.pgdg22.04+1_amd64.deb || true"
+
+        - name: Install contrib and anonymizer (optional)
+          ansible.builtin.shell:
+            cmd: "dpkg -i {{ remote_pkg_path }}postgresql-contrib_16+262.pgdg22.04+1_all.deb {{ remote_pkg_path }}postgresql_anonymizer_16_3.0.13_amd64.deb || true"
+
+        - name: Fix dependencies (this made initdb appear)
+          ansible.builtin.command: "apt-get install -f -y"
+
+      when: not initdb_stat.stat.exists
+
+    - name: Verify initdb now exists
+      ansible.builtin.stat:
+        path: "/usr/lib/postgresql/{{ pg_version }}/bin/initdb"
+      register: initdb_final
+
+    - name: Fail if initdb still missing
+      ansible.builtin.fail:
+        msg: "initdb still not found. Check package names and versions."
+      when: not initdb_final.stat.exists
+
+    - name: Create cluster if not exists
+      ansible.builtin.command: "pg_createcluster {{ pg_version }} main"
+      args:
+        creates: "/etc/postgresql/{{ pg_version }}/main/postgresql.conf"
+      when: initdb_final.stat.exists
+
+    - name: Start PostgreSQL
+      ansible.builtin.systemd:
+        name: postgresql
+        state: restarted
+        enabled: yes
+      when: initdb_final.stat.exists
+
+    - name: Configure postgresql.conf
+      ansible.builtin.lineinfile:
+        path: "/etc/postgresql/{{ pg_version }}/main/postgresql.conf"
+        regexp: "{{ item.regexp }}"
+        line: "{{ item.line }}"
+        state: present
+      loop:
+        - { regexp: "^#?listen_addresses\\s*=", line: "listen_addresses = '*'" }
+        - { regexp: "^#?shared_preload_libraries\\s*=", line: "shared_preload_libraries = 'pg_stat_statements'" } #anon не работает
+      notify: Restart PostgreSQL
+      when: initdb_final.stat.exists
+
+    - name: Configure pg_hba.conf
+      community.general.postgresql_pg_hba:
+        dest: "/etc/postgresql/{{ pg_version }}/main/pg_hba.conf"
+        contype: host
+        databases: all
+        users: "{{ item.user }}"
+        address: "{{ item.address }}"
+        method: "{{ item.method }}"
+      loop:
+        - { user: "all", address: "0.0.0.0/0", method: "md5" }
+        - { user: "postgres", address: "10.10.140.28/32", method: "trust" }
+        - { user: "postgres", address: "10.10.140.28/32", method: "scram-sha-256" }
+      notify: Restart PostgreSQL
+      when: initdb_final.stat.exists
+
+    - name: Apply configuration
+      ansible.builtin.meta: flush_handlers
+      when: initdb_final.stat.exists
+
+    - name: Activate extensions
+      community.general.postgresql_query:
+        db: postgres
+        login_user: postgres
+        login_unix_socket: /var/run/postgresql
+        query: "CREATE EXTENSION IF NOT EXISTS pg_stat_statements; CREATE EXTENSION IF NOT EXISTS anon CASCADE; SELECT anon.init();"
+      become: yes
+      become_user: postgres
+      ignore_errors: yes
+      when: initdb_final.stat.exists
+
+    - name: Show cluster status
+      ansible.builtin.shell:
+        cmd: "pg_lsclusters"
+      register: clusters
+      when: initdb_final.stat.exists
+
+    - name: Ensure directory exists
+      ansible.builtin.file:
+        path: /run/postgresql/
+        state: directory
+        mode: '0755'
+        owner: postgres
+        group: postgres
+
+    - name: Create file only if it does not exist
+      ansible.builtin.copy:
+        content: ""
+        dest: /run/postgresql/{{ pg_version }}-main.pid
+        force: false
+        mode: '0644'
+
+
+    - name: Print clusters
+      ansible.builtin.debug:
+        var: clusters.stdout_lines
+      when: initdb_final.stat.exists
+
+  handlers:
+    - name: Restart PostgreSQL
+      ansible.builtin.service:
+        name: postgresql
+        state: restarted
